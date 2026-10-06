@@ -7,7 +7,7 @@ use log::{debug, info, LevelFilter};
 #[derive(Parser, Debug)]
 #[command(name = "yoga-screens", about = "Apply display settings based on yoga mode")]
 struct Args {
-    #[arg(long, help = "Use given mode instead of querying yoga-mode")]
+    #[arg(long, help = "Use given mode instead of querying yoga-book-modes")]
     mode: Option<String>,
 
     #[arg(long, default_value_t = 500, help = "Poll interval ms")]
@@ -230,7 +230,7 @@ fn main() {
         let mode = if let Some(m) = &args.mode {
             m.clone()
         } else {
-            let current = yoga_mode::get_current_mode(0, 1, false, &prev_mode);  // No sticky for this app, per script
+            let current = yoga_book_modes::get_current_mode(0, 1, false, &prev_mode);  // No sticky for this app, per script
             if current == "Unknown" {
                 debug!("mode=Unknown; keeping previous mode={}", prev_mode);
                 prev_mode.clone()
