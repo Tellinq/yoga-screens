@@ -120,7 +120,7 @@ fn map_orientation_to_transform(orient: &str) -> String {
 }
 
 fn mode_transform(mode: &str) -> (String, String, bool, bool) {
-    let (mut top_t, mut bottom_t, mut top_on, mut bottom_on) = ("__".to_string(), "__".to_string(), true, true);
+    let (mut top_t, mut bottom_t, top_on, mut bottom_on) = ("__".to_string(), "__".to_string(), true, true);
 
     match mode.to_lowercase().as_str() {
         m if m.starts_with("tablet:canvas") => {
