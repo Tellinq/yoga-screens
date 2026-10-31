@@ -404,7 +404,7 @@ dependencies = [
 [[package]]
 name = "yoga-book-modes"
 version = "0.1.0"
-source = "git+https://github.com/Tellinq/yoga-book-modes#59c84faa8b22f91a5f7ab416570168acedc23faa"
+source = "git+https://github.com/Tellinq/yoga-book-modes#2049da1e6c1a869ab48693ba9ec9a4c53f80c308"
 dependencies = [
  "iio-hinge-rs",
  "iio-rotation-rs",
