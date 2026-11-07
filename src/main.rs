@@ -1,8 +1,13 @@
+    use std::env;
+use std::fs;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
-use clap::Parser;
-use log::{debug, info, LevelFilter};
+use clap::{Parser, ValueEnum};
+use log::{debug, info, warn, LevelFilter};
+
+/// Logical length of a panel's short side, used for the layout until the compositor reports one.
+const DEFAULT_PANEL_SIDE: i32 = 900;
 
 #[derive(Parser, Debug)]
 #[command(name = "yoga-screens", about = "Apply display settings based on yoga mode")]
@@ -19,11 +24,40 @@ struct Args {
     #[arg(long, action, help = "Equivalent to --repeat 1")]
     once: bool,
 
-    #[arg(long, action, help = "Do not execute niri commands, only print actions")]
+    #[arg(long, action, help = "Do not execute compositor commands, only print actions")]
     dry_run: bool,
+
+    #[arg(long, value_enum, default_value_t = Backend::Auto, help = "Compositor to configure; auto detects it from the session")]
+    backend: Backend,
 
     #[arg(long, default_value = "info", help = "info|debug")]
     log_level: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Backend {
+    Auto,
+    /// `niri msg`
+    Niri,
+    /// KDE Plasma (KWin), through `kscreen-doctor`
+    Kde,
+}
+
+impl Backend {
+    fn detect() -> Backend {
+        // XDG_CURRENT_DESKTOP first: the systemd user environment can keep a stale NIRI_SOCKET
+        // from an earlier niri session.
+        let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+        if desktop.split(':').any(|d| d == "kde") {
+            Backend::Kde
+        } else if desktop.split(':').any(|d| d == "niri") || env::var_os("NIRI_SOCKET").is_some() {
+            Backend::Niri
+        } else if env::var_os("KDE_FULL_SESSION").is_some() {
+            Backend::Kde
+        } else {
+            Backend::Niri
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,11 +68,32 @@ struct DisplayState {
     logical_size: (i32, i32),
 }
 
+impl Default for DisplayState {
+    fn default() -> Self {
+        DisplayState { on: false, transform: "normal".to_string(), logical_position: (0, 0), logical_size: (0, 0) }
+    }
+}
+
+/// One output setting to apply; transforms use niri's names (normal, 90, 180, 270).
+#[derive(Debug, Clone)]
+enum Change {
+    Power(&'static str, bool),
+    Transform(&'static str, String),
+    Position(&'static str, (i32, i32)),
+}
+
+fn read_outputs(backend: Backend) -> (DisplayState, DisplayState) {
+    match backend {
+        Backend::Kde => read_kde_outputs(),
+        _ => read_niri_outputs(),
+    }
+}
+
 fn read_niri_outputs() -> (DisplayState, DisplayState) {
     let output = Command::new("niri").arg("msg").arg("outputs").output().ok();
     let stdout = output.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
 
-    let mut edp1 = DisplayState { on: false, transform: "normal".to_string(), logical_position: (0, 0), logical_size: (0, 0) };
+    let mut edp1 = DisplayState::default();
     let mut edp2 = edp1.clone();
 
     let mut current_output: Option<String> = None;
@@ -75,6 +130,104 @@ fn read_niri_outputs() -> (DisplayState, DisplayState) {
     (edp1, edp2)
 }
 
+/// Reads `kscreen-doctor -j`. KWin's rotation includes the panel's mounting orientation, which
+/// niri hides, so it's taken back out to keep transforms in niri's terms.
+fn read_kde_outputs() -> (DisplayState, DisplayState) {
+    let output = Command::new("kscreen-doctor").arg("-j").output().ok();
+    let json: serde_json::Value = output
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default();
+
+    let mut edp1 = DisplayState::default();
+    let mut edp2 = edp1.clone();
+
+    for out in json["outputs"].as_array().into_iter().flatten() {
+        let name = out["name"].as_str().unwrap_or_default();
+        let state = match name {
+            "eDP-1" => &mut edp1,
+            "eDP-2" => &mut edp2,
+            _ => continue,
+        };
+        state.on = out["enabled"].as_bool().unwrap_or(false);
+        state.logical_position = (
+            out["pos"]["x"].as_i64().unwrap_or(0) as i32,
+            out["pos"]["y"].as_i64().unwrap_or(0) as i32,
+        );
+        let rotation = out["rotation"].as_u64().and_then(kde_rotation_degrees).unwrap_or(0);
+        state.transform = degrees_to_transform((rotation + 360 - panel_orientation(name)) % 360);
+
+        let scale = out["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+        let (w, h) = (
+            (out["size"]["width"].as_f64().unwrap_or(0.0) / scale).round() as i32,
+            (out["size"]["height"].as_f64().unwrap_or(0.0) / scale).round() as i32,
+        );
+        state.logical_size = if rotation % 180 == 90 { (h, w) } else { (w, h) };
+    }
+
+    (edp1, edp2)
+}
+
+/// KScreen's rotation flags (1 none, 2 left, 4 inverted, 8 right) as counter-clockwise degrees.
+fn kde_rotation_degrees(rotation: u64) -> Option<u32> {
+    match rotation {
+        1 => Some(0),
+        2 => Some(90),
+        4 => Some(180),
+        8 => Some(270),
+        _ => None,
+    }
+}
+
+fn kde_rotation_name(degrees: u32) -> &'static str {
+    match degrees % 360 {
+        90 => "left",
+        180 => "inverted",
+        270 => "right",
+        _ => "none",
+    }
+}
+
+fn transform_degrees(transform: &str) -> Option<u32> {
+    match transform {
+        "normal" => Some(0),
+        "90" => Some(90),
+        "180" => Some(180),
+        "270" => Some(270),
+        _ => None,
+    }
+}
+
+fn degrees_to_transform(degrees: u32) -> String {
+    match degrees % 360 {
+        90 => "90",
+        180 => "180",
+        270 => "270",
+        _ => "normal",
+    }
+    .to_string()
+}
+
+/// Rotation (counter-clockwise degrees) of a panel mounted at an angle, as forced on the kernel
+/// command line with `video=<connector>:panel_orientation=...`. KWin includes it in an output's
+/// rotation, the same way it does for orientations from the kernel's built-in quirks.
+fn panel_orientation(connector: &str) -> u32 {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let prefix = format!("video={}:", connector);
+    cmdline
+        .split_whitespace()
+        .filter_map(|arg| arg.strip_prefix(&prefix))
+        .flat_map(|opts| opts.split(','))
+        .filter_map(|opt| opt.strip_prefix("panel_orientation="))
+        .map(|orientation| match orientation {
+            "upside_down" => 180,
+            "left_side_up" => 90,
+            "right_side_up" => 270,
+            _ => 0,
+        })
+        .last()
+        .unwrap_or(0)
+}
+
 fn parse_logical_position(line: &str) -> Option<(i32, i32)> {
     if line.starts_with("Logical position:") {
         let parts: Vec<&str> = line.split_once(':')?.1.split(',').collect();
@@ -107,6 +260,17 @@ fn parse_transform(line: &str) -> Option<String> {
         };
     }
     None
+}
+
+/// Logical length of the panels' short side (both panels are the same), which is how far the
+/// layout offsets one display from the other.
+fn panel_side(edp1: &DisplayState, edp2: &DisplayState) -> i32 {
+    [edp1, edp2]
+        .into_iter()
+        .filter(|d| d.on)
+        .map(|d| d.logical_size.0.min(d.logical_size.1))
+        .find(|&side| side > 0)
+        .unwrap_or(DEFAULT_PANEL_SIDE)
 }
 
 fn map_orientation_to_transform(orient: &str) -> String {
@@ -166,17 +330,17 @@ fn mode_transform(mode: &str) -> (String, String, bool, bool) {
     (top_t, bottom_t, top_on, bottom_on)
 }
 
-fn set_display_plan(mode: &str) -> (bool, bool, String, String, i32, i32, i32, i32) {
+fn set_display_plan(mode: &str, side: i32) -> (bool, bool, String, String, i32, i32, i32, i32) {
     let (mut top_t, mut bottom_t, top_on, bottom_on) = mode_transform(mode);
     if top_t == "__" { top_t = String::new(); }
     if bottom_t == "__" { bottom_t = String::new(); }
 
-    let (mut top_x, mut top_y, mut bottom_x, mut bottom_y) = (0, 0, 0, 900);
+    let (mut top_x, mut top_y, mut bottom_x, mut bottom_y) = (0, 0, 0, side);
     if mode.to_lowercase().contains("book:right") {
-        bottom_x = 900;
+        bottom_x = side;
         bottom_y = 0;
     } else if mode.to_lowercase().contains("book:left") {
-        top_x = 900;
+        top_x = side;
         top_y = 0;
         bottom_x = 0;
         bottom_y = 0;
@@ -185,33 +349,65 @@ fn set_display_plan(mode: &str) -> (bool, bool, String, String, i32, i32, i32, i
     (top_on, bottom_on, top_t, bottom_t, top_x, top_y, bottom_x, bottom_y)
 }
 
-fn apply_output(display: &str, action: Option<&str>, transform: Option<&str>, pos: Option<(i32, i32)>, dry_run: bool) {
-    if dry_run {
-        if let Some(a) = action {
-            info!("Would run: niri msg output {} {}", display, a);
-        }
-        if let Some(t) = transform {
-            info!("Would run: niri msg output {} transform {}", display, t);
-        }
-        if let Some((x, y)) = pos {
-            info!("Would run: niri msg output {} position set {} {}", display, x, y);
-        }
-    } else {
-        if let Some(a) = action {
-            if a == "on" || a == "off" {
-                Command::new("niri").args(["msg", "output", display, a]).output().ok();
-            }
-        }
-        if let Some(t) = transform {
-            if ["normal", "90", "180", "270"].contains(&t) {
-                Command::new("niri").args(["msg", "output", display, "transform", t]).output().ok();
-            } else {
+fn apply_changes(backend: Backend, changes: &[Change], dry_run: bool) {
+    let changes: Vec<&Change> = changes
+        .iter()
+        .filter(|change| match change {
+            Change::Transform(display, t) if transform_degrees(t).is_none() => {
                 info!("Skipping invalid transform '{}' for {}", t, display);
+                false
             }
+            _ => true,
+        })
+        .collect();
+    if changes.is_empty() {
+        return;
+    }
+    match backend {
+        Backend::Kde => apply_kde(&changes, dry_run),
+        _ => changes.into_iter().for_each(|change| apply_niri(change, dry_run)),
+    }
+}
+
+fn apply_niri(change: &Change, dry_run: bool) {
+    let args = match change {
+        Change::Power(display, on) => vec![display.to_string(), if *on { "on" } else { "off" }.to_string()],
+        Change::Transform(display, t) => vec![display.to_string(), "transform".to_string(), t.clone()],
+        Change::Position(display, (x, y)) => {
+            vec![display.to_string(), "position".to_string(), "set".to_string(), x.to_string(), y.to_string()]
         }
-        if let Some((x, y)) = pos {
-            Command::new("niri").args(["msg", "output", display, "position", "set", &x.to_string(), &y.to_string()]).output().ok();
+    };
+    if dry_run {
+        info!("Would run: niri msg output {}", args.join(" "));
+    } else {
+        Command::new("niri").args(["msg", "output"]).args(&args).output().ok();
+    }
+}
+
+/// Applies everything in one `kscreen-doctor` call, so KWin switches layouts in one step instead
+/// of passing through (and possibly rejecting) intermediate ones.
+fn apply_kde(changes: &[&Change], dry_run: bool) {
+    let args: Vec<String> = changes
+        .iter()
+        .map(|change| match change {
+            Change::Power(display, on) => format!("output.{}.{}", display, if *on { "enable" } else { "disable" }),
+            Change::Transform(display, t) => {
+                let degrees = transform_degrees(t).unwrap_or(0) + panel_orientation(display);
+                format!("output.{}.rotation.{}", display, kde_rotation_name(degrees))
+            }
+            Change::Position(display, (x, y)) => format!("output.{}.position.{},{}", display, x, y),
+        })
+        .collect();
+    if dry_run {
+        info!("Would run: kscreen-doctor {}", args.join(" "));
+        return;
+    }
+    match Command::new("kscreen-doctor").args(&args).output() {
+        Ok(out) if !out.status.success() => {
+            warn!("kscreen-doctor {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
+        Err(err) => warn!("couldn't run kscreen-doctor: {}", err),
+        Ok(_) => {}
     }
 }
 
@@ -222,6 +418,9 @@ fn main() {
     }
 
     env_logger::builder().filter_level(if args.log_level == "debug" { LevelFilter::Debug } else { LevelFilter::Info }).init();
+
+    let backend = if args.backend == Backend::Auto { Backend::detect() } else { args.backend };
+    info!("backend={:?}", backend);
 
     let mut prev_mode = String::new();
     let mut repeat = args.repeat;
@@ -239,46 +438,50 @@ fn main() {
             }
         };
 
-        let (edp1, edp2) = read_niri_outputs();
-        debug!("read_niri: top_on={} bottom_on={} top_transform={} bottom_transform={} top_pos={:?} bottom_pos={:?}",
-            edp1.on, edp2.on, edp1.transform, edp2.transform, edp1.logical_position, edp2.logical_position);
-
         if mode == prev_mode {
             debug!("mode unchanged ({}); skipping display commands", mode);
         } else {
+            // Only read on changes: kscreen-doctor is too heavy to run on every poll.
+            let (edp1, edp2) = read_outputs(backend);
+            debug!("read_outputs: top_on={} bottom_on={} top_transform={} bottom_transform={} top_pos={:?} bottom_pos={:?}",
+                edp1.on, edp2.on, edp1.transform, edp2.transform, edp1.logical_position, edp2.logical_position);
+
             let (want_top_on, want_bottom_on, want_top_t, want_bottom_t, want_top_x, want_top_y, want_bottom_x, want_bottom_y) =
-                set_display_plan(&mode);
+                set_display_plan(&mode, panel_side(&edp1, &edp2));
+            let mut changes = Vec::new();
 
             // Force eDP-2 off in Stand/Tablet
             if mode == "Stand" || mode.starts_with("Tablet:") {
-                apply_output("eDP-2", Some("off"), None, None, args.dry_run);
+                changes.push(Change::Power("eDP-2", false));
             }
 
             // Apply top (eDP-1)
             if edp1.on != want_top_on {
-                apply_output("eDP-1", Some(if want_top_on { "on" } else { "off" }), None, None, args.dry_run);
+                changes.push(Change::Power("eDP-1", want_top_on));
             }
             if want_top_on {
                 if !want_top_t.is_empty() {
-                    apply_output("eDP-1", None, Some(&want_top_t), None, args.dry_run);
+                    changes.push(Change::Transform("eDP-1", want_top_t.clone()));
                 }
                 if edp1.logical_position != (want_top_x, want_top_y) {
-                    apply_output("eDP-1", None, None, Some((want_top_x, want_top_y)), args.dry_run);
+                    changes.push(Change::Position("eDP-1", (want_top_x, want_top_y)));
                 }
             }
 
             // Apply bottom (eDP-2)
-            if edp2.on != want_bottom_on {
-                apply_output("eDP-2", Some(if want_bottom_on { "on" } else { "off" }), None, None, args.dry_run);
+            if edp2.on != want_bottom_on && !(mode == "Stand" || mode.starts_with("Tablet:")) {
+                changes.push(Change::Power("eDP-2", want_bottom_on));
             }
             if want_bottom_on {
                 if !want_bottom_t.is_empty() {
-                    apply_output("eDP-2", None, Some(&want_bottom_t), None, args.dry_run);
+                    changes.push(Change::Transform("eDP-2", want_bottom_t.clone()));
                 }
                 if edp2.logical_position != (want_bottom_x, want_bottom_y) {
-                    apply_output("eDP-2", None, None, Some((want_bottom_x, want_bottom_y)), args.dry_run);
+                    changes.push(Change::Position("eDP-2", (want_bottom_x, want_bottom_y)));
                 }
             }
+
+            apply_changes(backend, &changes, args.dry_run);
 
             info!("mode={} top={}-{}@{},{} bottom={}-{}@{},{}",
                 mode, want_top_on as i32, want_top_t, want_top_x, want_top_y, want_bottom_on as i32, want_bottom_t, want_bottom_x, want_bottom_y);
@@ -294,5 +497,34 @@ fn main() {
         }
 
         thread::sleep(Duration::from_millis(args.poll_ms));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kde_rotation_round_trips() {
+        for t in ["normal", "90", "180", "270"] {
+            let degrees = transform_degrees(t).unwrap();
+            let flag = match kde_rotation_name(degrees) {
+                "none" => 1,
+                "left" => 2,
+                "inverted" => 4,
+                _ => 8,
+            };
+            assert_eq!(degrees_to_transform(kde_rotation_degrees(flag).unwrap()), t);
+        }
+    }
+
+    #[test]
+    fn layout_offsets_by_panel_side() {
+        let (.., top_x, top_y, bottom_x, bottom_y) = set_display_plan("Laptop:Propped", 1125);
+        assert_eq!((top_x, top_y, bottom_x, bottom_y), (0, 0, 0, 1125));
+        let (.., top_x, _, bottom_x, bottom_y) = set_display_plan("Book:Right", 1125);
+        assert_eq!((top_x, bottom_x, bottom_y), (0, 1125, 0));
+        let (.., top_x, _, bottom_x, _) = set_display_plan("Book:Left", 1125);
+        assert_eq!((top_x, bottom_x), (1125, 0));
     }
 }

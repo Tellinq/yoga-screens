@@ -1,0 +1,13 @@
+[Unit]
+Description=Rotate and arrange the Yoga Book 9 displays for its posture
+# Plasma only; niri starts it with spawn-at-startup.
+PartOf=graphical-session.target
+After=plasma-core.target
+
+[Service]
+ExecStart=%h/.config/niri/scripts/yoga-screens
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=plasma-workspace.target
