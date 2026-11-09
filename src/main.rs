@@ -276,9 +276,9 @@ fn panel_side(edp1: &DisplayState, edp2: &DisplayState) -> i32 {
 fn map_orientation_to_transform(orient: &str) -> String {
     match orient.to_lowercase().as_str() {
         "normal" | "top-up" | "up" => "normal".to_string(),
-        "left-up" | "left" => "90".to_string(),
-        "right-up" | "right" => "270".to_string(),
-        "bottom-up" | "bottom" | "inverted" => "180".to_string(),
+        "leftup" | "left-up" | "left" => "90".to_string(),
+        "rightup" | "right-up" | "right" => "270".to_string(),
+        "bottomup" | "bottom-up" | "bottom" | "inverted" => "180".to_string(),
         _ => "__".to_string(),  // Placeholder
     }
 }
@@ -516,6 +516,24 @@ mod tests {
             };
             assert_eq!(degrees_to_transform(kde_rotation_degrees(flag).unwrap()), t);
         }
+    }
+
+    #[test]
+    fn tablet_flat_follows_orientation() {
+        for (mode, want) in [
+            ("Tablet:Flat:normal", "normal"),
+            ("Tablet:Flat:leftup", "90"),
+            ("Tablet:Flat:rightup", "270"),
+            ("Tablet:Flat:bottomup", "180"),
+        ] {
+            assert_eq!(mode_transform(mode).0, want, "{mode}");
+        }
+    }
+
+    #[test]
+    fn tablet_canvas_forces_normal() {
+        let (top, bottom, top_on, bottom_on) = mode_transform("Tablet:Canvas");
+        assert_eq!((top.as_str(), bottom.as_str(), top_on, bottom_on), ("normal", "normal", true, false));
     }
 
     #[test]
